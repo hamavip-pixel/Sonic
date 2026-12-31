@@ -55,10 +55,16 @@ jobs:
               rm -rf build_work/ENGINE/SDK
               cp -R "$EXT_ROOT/SDK" build_work/ENGINE/SDK
             fi
+            EXT_IMGUI=$(find build_work/sdk_tmp -name "imgui.h" -print -quit)
+            if [ -n "$EXT_IMGUI" ] && [ -z "$(find build_work/ENGINE -name 'imgui.h' -print -quit)" ]; then
+              mkdir -p build_work/ENGINE/ESP/imgui
+              cp -R "$(dirname "$EXT_IMGUI")/." build_work/ENGINE/ESP/imgui/
+            fi
           fi
 
           rm -f build_work/ENGINE/ESP/imgui/imgui_demo.cpp
           find build_work/ENGINE -name ".DS_Store" -delete
+          find build_work/ENGINE -maxdepth 4 -iname "imgui.h" || true
 
       - name: Patch HAMA⚡VIP 4.7.0 ESP Offsets, Guard & Dual-Mode VIP
         run: |
@@ -66,6 +72,14 @@ jobs:
           import os, re, glob, textwrap
 
           engine_dir = "build_work/ENGINE"
+
+          imgui_hdr = ""
+          for r, _, fs in os.walk(engine_dir):
+              if "imgui.h" in fs:
+                  imgui_hdr = os.path.join(r, "imgui.h")
+                  break
+          if not imgui_hdr:
+              raise RuntimeError("imgui.h not found in build_work/ENGINE! Add ImGui headers to PROJECT-NOCRASH.zip or MUELLER SDK IOS 4.7.zip.")
 
           def find_matching_brace(src, open_pos):
               depth, i, n = 0, open_pos, len(src)
@@ -114,7 +128,6 @@ jobs:
               tail = end + 1 + (1 if end + 1 < len(src) and src[end + 1] == ';' else 0)
               return src[:m.start()] + repl.strip() + src[tail:], 1
 
-          # 1. Embed IMG_5339.JPG into ESP/MHLogoData.h
           os.makedirs(os.path.join(engine_dir, "ESP"), exist_ok=True)
           logo_hdr = os.path.join(engine_dir, "ESP/MHLogoData.h")
           if os.path.exists("IMG_5339.JPG") and os.path.getsize("IMG_5339.JPG") > 100:
@@ -128,7 +141,6 @@ jobs:
               with open(logo_hdr, "w", encoding="utf-8") as f:
                   f.write("#pragma once\nstatic const unsigned int mh_logo_jpg_len = 0;\nstatic const unsigned char mh_logo_jpg[] = {0};\n")
 
-          # 2. Write HAMA_ESP_Offsets_470.h with all 4.7.0 offsets (GL, TW, KR, VNG, FLASH)
           offsets_hdr = os.path.join(engine_dir, "HAMA_ESP_Offsets_470.h")
           with open(offsets_hdr, "w", encoding="utf-8") as f:
               f.write(textwrap.dedent("""\
@@ -147,7 +159,6 @@ jobs:
               };
 
               static inline HAMAESPOffsets470 HAMAGetESPOffsets470() {
-                  // Default: TW 4.7.0
                   HAMAESPOffsets470 off = {
                       "TW",
                       0x10AF7CE68ULL,
@@ -162,26 +173,20 @@ jobs:
                   if (!BundID) return off;
 
                   if ([BundID containsString:@"com.tencent.ig"]) {
-                      // GL 4.7.0
                       off = { "GL", 0x10AEEA7E8ULL, 0x105487F70ULL, 0x10B103D80ULL, 0x10223CD4CULL, 0x10ACADED0ULL, 0x106800304ULL };
                   } else if ([BundID containsString:@"pubg.krmobile"]) {
-                      // KR 4.7.0
                       off = { "KR", 0x10AEE2368ULL, 0x1054E7864ULL, 0x10B0FB900ULL, 0x1022ABCECULL, 0x10ACA6010ULL, 0x10685FC94ULL };
                   } else if ([BundID containsString:@"vn.vng.pubgmobile"]) {
-                      // VNG 4.7.0
                       off = { "VNG", 0x10AAAC2E8ULL, 0x105231F04ULL, 0x10ACC5880ULL, 0x101FE9EECULL, 0x10A85EE60ULL, 0x1065AA240ULL };
                   } else if ([BundID containsString:@"rekoo"]) {
-                      // TW 4.7.0
                       off = { "TW", 0x10AF7CE68ULL, 0x10553879CULL, 0x10B196400ULL, 0x1022EF72CULL, 0x10AD408F0ULL, 0x1068B0B30ULL };
                   } else if ([BundID containsString:@"flash"] || [BundID containsString:@"pubgm.flash"]) {
-                      // FLASH 4.7.0
                       off = { "FLASH", 0x10AEDA4E8ULL, 0x105478E2CULL, 0x10B0F3AA0ULL, 0x10222F28CULL, 0x10AC9DBC0ULL, 0x1067F2AF8ULL };
                   }
                   return off;
               }
               """))
 
-          # 3. Fix legacy <netinet6/in6.h>
           for r, _, fs in os.walk(engine_dir):
               for fn in fs:
                   if fn.endswith((".h", ".hpp", ".m", ".mm", ".c", ".cpp")):
@@ -190,7 +195,6 @@ jobs:
                       if "netinet6/in6.h" in t:
                           open(fp, "w", encoding="utf-8").write(t.replace("netinet6/in6.h", "netinet/in.h"))
 
-          # 4. Patch obbbbl() and GetGNames() in Engine.mm / Menu.mm / Esp.mm
           new_obbbbl = textwrap.dedent("""\
           long obbbbl() {
               uintptr_t base = Get_module_base();
@@ -219,7 +223,14 @@ jobs:
                   src, _ = replace_func(src, r"TNameEntryArray\s*\*\s*GetGNames\s*\(\s*\)\s*\{", new_getgnames)
                   open(tp, "w", encoding="utf-8").write(src)
 
-          # 5. Generate Makefile compatible with Sonic/HMOOD sources
+          include_dirs = [".", "ESP", "SDK"]
+          for r, _, fs in os.walk(engine_dir):
+              if any(h in fs for h in ("imgui.h", "SDK.hpp")) or os.path.basename(r) == "imgui":
+                  rel = os.path.relpath(r, engine_dir)
+                  if rel not in include_dirs:
+                      include_dirs.append(rel)
+          inc_flags = " ".join(f"-I{d}" for d in include_dirs)
+
           sources = []
           for rel in ["Menu.mm", "Engine.mm", "Esp.mm", "ESP/PubgLoad.mm", "ESP/FarsiType.cpp", "ESP/ini_rw.cpp"]:
               if os.path.exists(os.path.join(engine_dir, rel)):
@@ -235,6 +246,7 @@ jobs:
           )
           sources.extend(sdk_cpp)
 
+          imgui_dir = os.path.relpath(os.path.dirname(imgui_hdr), engine_dir)
           src_block = " \\\n\t".join(sources)
           makefile = textwrap.dedent(f"""\
           THEOS ?= $(HOME)/theos
@@ -250,12 +262,12 @@ jobs:
           HAMAVIP_INSTALL_PATH = @executable_path/Frameworks
           HAMAVIP_FRAMEWORKS = Metal MetalKit CoreTelephony IOKit UIKit Foundation Security QuartzCore CoreGraphics CoreText AVFoundation Accelerate GLKit SystemConfiguration GameController
           HAMAVIP_LDFLAGS += -undefined dynamic_lookup
-          HAMAVIP_CCFLAGS = -w -Wno-error -std=gnu++17 -fno-rtti -fno-exceptions -fvisibility=hidden -DNDEBUG -Wno-module-import-in-extern-c -I. -IESP -ISDK
-          HAMAVIP_CFLAGS = -w -Wno-error -fobjc-arc -fvisibility=hidden -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-value -I. -IESP
+          HAMAVIP_CCFLAGS = -w -Wno-error -std=gnu++17 -fno-rtti -fno-exceptions -fvisibility=hidden -DNDEBUG -Wno-module-import-in-extern-c {inc_flags}
+          HAMAVIP_CFLAGS = -w -Wno-error -fobjc-arc -fvisibility=hidden -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-value {inc_flags}
 
           HAMAVIP_FILES = {src_block} \\
-          \t$(wildcard ESP/imgui/*.mm) \\
-          \t$(filter-out ESP/imgui/imgui_demo.cpp, $(wildcard ESP/imgui/*.cpp))
+          \t$(wildcard {imgui_dir}/*.mm) \\
+          \t$(filter-out {imgui_dir}/imgui_demo.cpp, $(wildcard {imgui_dir}/*.cpp))
 
           include $(THEOS_MAKE_PATH)/library.mk
           """)
