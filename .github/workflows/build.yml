@@ -29,31 +29,36 @@ jobs:
           fi
           ls -lh PROJECT-NOCRASH.zip IMG_5339.JPG || true
 
-      - name: Extract Sonic Project & Normalize SDK
+      - name: Extract HMOOD Project & Normalize SDK
         run: |
           rm -rf build_work
           mkdir -p build_work/src_tmp build_work/ENGINE
           unzip -q "PROJECT-NOCRASH.zip" -d build_work/src_tmp
           rm -rf build_work/src_tmp/__MACOSX
-          find build_work/src_tmp -name ".DS_Store" -delete
+          find build_work/src_tmp -name "._*" -delete -o -name ".DS_Store" -delete
 
-          SDK_HPP=$(find build_work/src_tmp -name "SDK.hpp" -print -quit)
-          if [ -z "$SDK_HPP" ]; then
-            echo "ERROR: SDK.hpp not found inside PROJECT-NOCRASH.zip!"
+          MENU_MM=$(find build_work/src_tmp -name "Menu.mm" -print -quit)
+          if [ -z "$MENU_MM" ]; then
+            echo "ERROR: Menu.mm not found inside PROJECT-NOCRASH.zip!"
             exit 1
           fi
-          SRC_ROOT=$(dirname "$SDK_HPP")
+          SRC_ROOT=$(dirname "$MENU_MM")
+          echo "Found HMOOD source root: $SRC_ROOT"
           cp -R "$SRC_ROOT/." build_work/ENGINE/
 
           if [ -f "MUELLER SDK IOS 4.7.zip" ]; then
             mkdir -p build_work/sdk_tmp
             unzip -q "MUELLER SDK IOS 4.7.zip" -d build_work/sdk_tmp
+            rm -rf build_work/sdk_tmp/__MACOSX
+            find build_work/sdk_tmp -name "._*" -delete -o -name ".DS_Store" -delete
             EXT_SDK=$(find build_work/sdk_tmp -name "SDK.hpp" -print -quit)
             if [ -n "$EXT_SDK" ]; then
               EXT_ROOT=$(dirname "$EXT_SDK")
               cp "$EXT_ROOT/SDK.hpp" build_work/ENGINE/SDK.hpp
-              rm -rf build_work/ENGINE/SDK
-              cp -R "$EXT_ROOT/SDK" build_work/ENGINE/SDK
+              if [ -d "$EXT_ROOT/SDK" ]; then
+                rm -rf build_work/ENGINE/SDK
+                cp -R "$EXT_ROOT/SDK" build_work/ENGINE/SDK
+              fi
             fi
             EXT_IMGUI=$(find build_work/sdk_tmp -name "imgui.h" -print -quit)
             if [ -n "$EXT_IMGUI" ] && [ -z "$(find build_work/ENGINE -name 'imgui.h' -print -quit)" ]; then
@@ -63,10 +68,11 @@ jobs:
           fi
 
           rm -f build_work/ENGINE/ESP/imgui/imgui_demo.cpp
-          find build_work/ENGINE -name ".DS_Store" -delete
-          find build_work/ENGINE -maxdepth 4 -iname "imgui.h" || true
+          find build_work/ENGINE -name "._*" -delete -o -name ".DS_Store" -delete
+          echo "--- imgui.h locations ---"
+          find build_work/ENGINE -iname "imgui.h" || true
 
-      - name: Patch HAMA⚡VIP 4.7.0 ESP Offsets, Guard & Dual-Mode VIP
+      - name: Patch HAMA⚡VIP 4.7.0 ESP Offsets, Compatibility & Makefile
         run: |
           python3 - << 'PYEOF'
           import os, re, glob, textwrap
@@ -79,7 +85,7 @@ jobs:
                   imgui_hdr = os.path.join(r, "imgui.h")
                   break
           if not imgui_hdr:
-              raise RuntimeError("imgui.h not found in build_work/ENGINE! Add ImGui headers to PROJECT-NOCRASH.zip or MUELLER SDK IOS 4.7.zip.")
+              raise RuntimeError("imgui.h not found in build_work/ENGINE!")
 
           def find_matching_brace(src, open_pos):
               depth, i, n = 0, open_pos, len(src)
@@ -128,6 +134,7 @@ jobs:
               tail = end + 1 + (1 if end + 1 < len(src) and src[end + 1] == ';' else 0)
               return src[:m.start()] + repl.strip() + src[tail:], 1
 
+          # 1. Embed IMG_5339.JPG into ESP/MHLogoData.h
           os.makedirs(os.path.join(engine_dir, "ESP"), exist_ok=True)
           logo_hdr = os.path.join(engine_dir, "ESP/MHLogoData.h")
           if os.path.exists("IMG_5339.JPG") and os.path.getsize("IMG_5339.JPG") > 100:
@@ -141,6 +148,7 @@ jobs:
               with open(logo_hdr, "w", encoding="utf-8") as f:
                   f.write("#pragma once\nstatic const unsigned int mh_logo_jpg_len = 0;\nstatic const unsigned char mh_logo_jpg[] = {0};\n")
 
+          # 2. Write HAMA_ESP_Offsets_470.h (GL, TW, KR, VNG, FLASH)
           offsets_hdr = os.path.join(engine_dir, "HAMA_ESP_Offsets_470.h")
           with open(offsets_hdr, "w", encoding="utf-8") as f:
               f.write(textwrap.dedent("""\
@@ -187,6 +195,7 @@ jobs:
               }
               """))
 
+          # 3. Fix legacy <netinet6/in6.h>
           for r, _, fs in os.walk(engine_dir):
               for fn in fs:
                   if fn.endswith((".h", ".hpp", ".m", ".mm", ".c", ".cpp")):
@@ -195,6 +204,7 @@ jobs:
                       if "netinet6/in6.h" in t:
                           open(fp, "w", encoding="utf-8").write(t.replace("netinet6/in6.h", "netinet/in.h"))
 
+          # 4. Patch obbbbl() and GetGNames()
           new_obbbbl = textwrap.dedent("""\
           long obbbbl() {
               uintptr_t base = Get_module_base();
@@ -223,6 +233,40 @@ jobs:
                   src, _ = replace_func(src, r"TNameEntryArray\s*\*\s*GetGNames\s*\(\s*\)\s*\{", new_getgnames)
                   open(tp, "w", encoding="utf-8").write(src)
 
+          # 5. Patch Esp.mm for 4.7 UVehicleCommonComponent HP / HPMax compatibility
+          esp_path = os.path.join(engine_dir, "Esp.mm")
+          if os.path.exists(esp_path):
+              esp_src = open(esp_path, "r", errors="ignore").read()
+              hp_helper = textwrap.dedent("""\
+              namespace HamaVehCompat {
+                  template <typename T>
+                  auto ReadHPImpl(const T* c, int) -> decltype(c->HP, float()) { return static_cast<float>(c->HP); }
+                  template <typename T>
+                  auto ReadHPImpl(const T* c, long) -> decltype(c->CurrentHP, float()) { return static_cast<float>(c->CurrentHP); }
+                  template <typename T>
+                  auto ReadHPImpl(const T* c, unsigned long) -> decltype(c->VehicleHP, float()) { return static_cast<float>(c->VehicleHP); }
+                  template <typename T>
+                  auto ReadHPImpl(const T* c, ...) -> float { return 0.f; }
+                  template <typename T>
+                  inline float ReadHP(const T* c) { return c ? ReadHPImpl(c, 0) : 0.f; }
+
+                  template <typename T>
+                  auto ReadHPMaxImpl(const T* c, int) -> decltype(c->HPMax, float()) { return static_cast<float>(c->HPMax); }
+                  template <typename T>
+                  auto ReadHPMaxImpl(const T* c, long) -> decltype(c->MaxHP, float()) { return static_cast<float>(c->MaxHP); }
+                  template <typename T>
+                  auto ReadHPMaxImpl(const T* c, ...) -> float { return 0.f; }
+                  template <typename T>
+                  inline float ReadHPMax(const T* c) { return c ? ReadHPMaxImpl(c, 0) : 0.f; }
+              }
+              """)
+              if "namespace HamaVehCompat" not in esp_src:
+                  esp_src = hp_helper + "\n" + esp_src
+              esp_src = re.sub(r"common->HPMax\b", "HamaVehCompat::ReadHPMax(common)", esp_src)
+              esp_src = re.sub(r"common->HP\b", "HamaVehCompat::ReadHP(common)", esp_src)
+              open(esp_path, "w", encoding="utf-8").write(esp_src)
+
+          # 6. Auto-collect include directories & source files
           include_dirs = [".", "ESP", "SDK"]
           for r, _, fs in os.walk(engine_dir):
               if any(h in fs for h in ("imgui.h", "SDK.hpp")) or os.path.basename(r) == "imgui":
@@ -236,9 +280,9 @@ jobs:
               if os.path.exists(os.path.join(engine_dir, rel)):
                   sources.append(rel)
 
-          basic_cpp = os.path.join(engine_dir, "SDK/SHANKS_PUBGM_Basic.cpp")
-          if os.path.exists(basic_cpp):
-              sources.append("SDK/SHANKS_PUBGM_Basic.cpp")
+          for basic_rel in ["SDK/SHANKS_PUBGM_Basic.cpp", "SDK/MUELLER-IOS_Basic.cpp"]:
+              if os.path.exists(os.path.join(engine_dir, basic_rel)):
+                  sources.append(basic_rel)
 
           sdk_cpp = sorted(
               os.path.relpath(p, engine_dir)
